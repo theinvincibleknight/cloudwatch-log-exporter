@@ -2,7 +2,7 @@
 
 ## Overview
 
-`glue_job_log_exporter.py` is an AWS Glue Python Shell job that automates the daily export of CloudWatch Log Groups to S3 with a clean, date-partitioned folder structure.
+`glue_job_log_exporter.py` is an AWS Glue Python Shell job that automates the daily export of CloudWatch Log Groups to S3 with a clean, date-partitioned folder structure. It supports exporting from multiple AWS regions in a single job run.
 
 ## Why This Exists
 
@@ -13,19 +13,45 @@ CloudWatch's `CreateExportTask` API exports logs to S3 but uses randomly generat
 ### 1. Parameter Resolution
 
 ```python
-args = getResolvedOptions(sys.argv, ["S3_BUCKET", "LOG_GROUPS"])
-
-S3_BUCKET = args["S3_BUCKET"]
-LOG_GROUPS = [lg.strip() for lg in args["LOG_GROUPS"].split(",") if lg.strip()]
+args = getResolvedOptions(sys.argv, ["EXPORT_CONFIG"])
 ```
 
-The job accepts two parameters passed via the Glue job configuration:
-- `S3_BUCKET`: The destination bucket name
-- `LOG_GROUPS`: A comma-separated string of log group names, split into a list
+The job accepts a single parameter `EXPORT_CONFIG` that contains all region, bucket, and log group mappings in a compact format.
 
 `getResolvedOptions` is a Glue utility that parses `--key value` style arguments from `sys.argv`.
 
-### 2. Time Window Calculation
+### 2. Config Parsing
+
+```python
+def parse_export_config(config_str):
+    entries = []
+    for entry in config_str.split(";"):
+        parts = entry.split("|")
+        region = parts[0].strip()
+        bucket = parts[1].strip()
+        log_groups = [lg.strip() for lg in parts[2].split(",") if lg.strip()]
+        entries.append({"region": region, "bucket": bucket, "log_groups": log_groups})
+    return entries
+```
+
+The config string format is: `region|bucket|log_group1,log_group2;region|bucket|log_group3`
+
+This is parsed into a list of dictionaries, each representing a region's export configuration. The format avoids JSON to keep Glue job parameter values simple and readable.
+
+### 3. Regional Client Caching
+
+```python
+_logs_clients = {}
+
+def get_logs_client(region):
+    if region not in _logs_clients:
+        _logs_clients[region] = boto3.client("logs", region_name=region)
+    return _logs_clients[region]
+```
+
+Since CloudWatch APIs are regional, we create separate boto3 clients for each region. Clients are cached in a dictionary to avoid recreating them for every log group in the same region.
+
+### 4. Time Window Calculation
 
 ```python
 today_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -46,7 +72,7 @@ from_time_ms = int(yesterday_start.timestamp() * 1000)
 to_time_ms = int(yesterday_end.timestamp() * 1000)
 ```
 
-### 3. S3 Prefix Construction
+### 5. S3 Prefix Construction
 
 ```python
 def build_s3_prefix(log_group_name, export_date):
@@ -68,14 +94,14 @@ AWSLogs/my-app/prod/2025/01/15
 
 The `strip("/")` handles log groups that start or end with slashes to avoid double-slash issues in the S3 path.
 
-### 4. Export Task Creation
+### 6. Export Task Creation
 
 ```python
 response = logs_client.create_export_task(
     logGroupName=log_group_name,
     fromTime=from_time_ms,
     to=to_time_ms,
-    destination=S3_BUCKET,
+    destination=bucket,
     destinationPrefix=s3_prefix,
 )
 ```
@@ -83,14 +109,15 @@ response = logs_client.create_export_task(
 The `CreateExportTask` API is called with:
 - The log group to export
 - The time window (previous day)
-- The S3 bucket and prefix
+- The S3 bucket (must be in the same region as the log group)
+- The prefix controlling the folder structure
 
 CloudWatch will write logs under the provided prefix, appending its own task-ID and stream-name subfolders.
 
-### 5. Waiting for Task Completion
+### 7. Waiting for Task Completion
 
 ```python
-def wait_for_export_task(task_id):
+def wait_for_export_task(logs_client, task_id):
     elapsed = 0
     while elapsed < MAX_TASK_WAIT:
         response = logs_client.describe_export_tasks(taskId=task_id)
@@ -105,29 +132,33 @@ def wait_for_export_task(task_id):
 
 **Why wait?** CloudWatch only allows **one active export task per account at a time**. If you try to create a second task while one is running, you get a `LimitExceededException`. So we must wait for each task to finish before starting the next.
 
-The function polls `DescribeExportTasks` every 10 seconds until the task either completes, fails, or hits the 1-hour safety timeout.
+The function polls `DescribeExportTasks` every 10 seconds until the task either completes, fails, or hits the 1-hour safety timeout. Note that the regional client is passed in so it queries the correct region's export status.
 
-### 6. Throttle Handling
+### 8. Throttle Handling
 
 ```python
 except logs_client.exceptions.LimitExceededException:
-    print("  [THROTTLE] LimitExceededException - waiting 60s before retry...")
     time.sleep(60)
     # Retry once
 ```
 
 If despite our sequential logic a `LimitExceededException` occurs (e.g., another process triggered an export), the job waits 60 seconds and retries once.
 
-### 7. Sequential Processing
+### 9. Multi-Region Sequential Processing
 
 ```python
-for log_group_name in LOG_GROUPS:
-    # create export task
-    # wait for it to finish
-    # move to next
+for entry in EXPORT_CONFIG:
+    region = entry["region"]
+    bucket = entry["bucket"]
+    logs_client = get_logs_client(region)
+
+    for log_group_name in entry["log_groups"]:
+        # create export task using regional client
+        # wait for it to finish
+        # move to next
 ```
 
-The main loop processes log groups one at a time. This is not a limitation of the script design — it's a hard constraint from the CloudWatch API (one active export per account).
+The outer loop iterates through regions, the inner loop through log groups in that region. All processing is sequential because the one-active-export-task limit is per account (not per region).
 
 ## Flow Diagram
 
@@ -139,18 +170,25 @@ The main loop processes log groups one at a time. This is not a limitation of th
                   │
                   ▼
 ┌─────────────────────────────────────────────┐
+│  Parse EXPORT_CONFIG into region entries     │
+└─────────────────┬───────────────────────────┘
+                  │
+                  ▼
+┌─────────────────────────────────────────────┐
 │  Calculate time window:                      │
 │  yesterday 00:00 UTC → today 00:00 UTC      │
 └─────────────────┬───────────────────────────┘
                   │
                   ▼
 ┌─────────────────────────────────────────────┐
-│  For each log group in LOG_GROUPS:           │
+│  For each region entry:                      │
+│    Create regional CloudWatch client         │
 │                                              │
-│  1. Build S3 prefix with date structure      │
-│  2. Call CreateExportTask                    │
-│  3. Poll DescribeExportTasks until done      │
-│  4. Move to next log group                   │
+│    For each log group:                       │
+│      1. Build S3 prefix with date structure  │
+│      2. Call CreateExportTask                │
+│      3. Poll DescribeExportTasks until done  │
+│      4. Move to next log group               │
 └─────────────────┬───────────────────────────┘
                   │
                   ▼
@@ -165,7 +203,52 @@ The main loop processes log groups one at a time. This is not a limitation of th
 |----------|--------|
 | Glue over Lambda | Lambda's 15-min timeout can't handle many log groups with wait times |
 | No state management | Daily midnight schedule makes the time window deterministic |
+| Multi-region single job | Avoids deploying separate jobs per region |
+| Region-specific clients | CloudWatch APIs are regional; must use correct endpoint |
+| Same-region buckets | CloudWatch API requirement — export destination must be in same region |
 | Sequential processing | CloudWatch API limitation (one export task at a time per account) |
+| Pipe-separated config | Simpler than JSON for Glue job parameters |
 | 10-second poll interval | Balances responsiveness with API call costs |
 | 1-hour max wait | Safety limit to prevent infinite loops on stuck tasks |
 | Single retry on throttle | Simple recovery without complex retry logic |
+| Client caching | Avoids recreating boto3 clients for each log group in same region |
+
+## Notes on AWS Glue update-job API
+
+When updating an existing Glue job via CLI (`aws glue update-job`), the API requires `Role` and `Command` fields to be present in the `--job-update` payload even if you're only changing `DefaultArguments`. Omitting them results in errors:
+
+- `Command should not be null` — if `Command` is missing
+- `Role should not be null or empty` — if `Role` is missing
+
+This is a quirk of the Glue API — it doesn't merge with existing values for these required fields.
+
+## Multi-Region Architecture
+
+```
+┌────────────────────────────────────────────────────────────┐
+│              Glue Job (runs in ap-south-1)                  │
+│                                                            │
+│  ┌─────────────────────┐    ┌─────────────────────┐       │
+│  │ CloudWatch Client    │    │ CloudWatch Client    │       │
+│  │ (ap-south-1)        │    │ (us-east-1)          │       │
+│  └──────────┬──────────┘    └──────────┬──────────┘       │
+└─────────────┼──────────────────────────┼──────────────────┘
+              │                          │
+              ▼                          ▼
+┌─────────────────────────┐  ┌─────────────────────────┐
+│ CloudWatch Logs          │  │ CloudWatch Logs          │
+│ (ap-south-1)            │  │ (us-east-1)              │
+│                          │  │                          │
+│ - app/prod              │  │ - waf-logs               │
+│ - vpc-flow-logs         │  │                          │
+└──────────┬──────────────┘  └──────────┬──────────────┘
+           │                            │
+           ▼                            ▼
+┌─────────────────────────┐  ┌─────────────────────────┐
+│ S3 Bucket                │  │ S3 Bucket                │
+│ (ap-south-1)            │  │ (us-east-1)              │
+│ my-archive-aps1         │  │ my-archive-use1          │
+└─────────────────────────┘  └─────────────────────────┘
+```
+
+The Glue job runs in one region but creates CloudWatch clients pointing to other regions. The export task itself runs within CloudWatch's infrastructure in that target region, writing directly to the same-region S3 bucket. The Glue job just orchestrates (create task + poll status) — no data flows through it.

@@ -1,9 +1,13 @@
 """
-AWS Glue Python Shell Job: CloudWatch Log Group Exporter to S3
+AWS Glue Python Shell Job: CloudWatch Log Group Exporter to S3 (Multi-Region)
 
 Exports the previous day's logs for specified CloudWatch Log Groups to S3
 in a structured date-partitioned format:
 s3://<bucket>/AWSLogs/<loggroup_name>/<year>/<month>/<day>/
+
+Supports exporting log groups from multiple AWS regions in a single job run.
+Each region's logs are exported to a bucket in that same region (CloudWatch
+CreateExportTask requires the bucket to be in the same region as the log group).
 
 Schedule this job to run daily at midnight (or shortly after).
 It always exports the previous full day (00:00 to 23:59:59 UTC).
@@ -11,12 +15,17 @@ It always exports the previous full day (00:00 to 23:59:59 UTC).
 Usage:
   - Deploy as a Glue Python Shell job (Python 3.9, 1 DPU max capacity)
   - Configure job parameters:
-      --S3_BUCKET: Target S3 bucket name
-      --LOG_GROUPS: Comma-separated list of log group names to export
+      --EXPORT_CONFIG: Region-wise export configuration (see format below)
+
+  EXPORT_CONFIG format (semicolon-separated entries):
+      <region>|<s3_bucket>|<log_group_1>,<log_group_2>;  <region>|<s3_bucket>|<log_group_3>
+
+  Example:
+      ap-south-1|my-archive-bucket-aps1|app/prod,vpc-flow-logs;us-east-1|my-archive-bucket-use1|waf-logs
 
 IAM Role requires permissions for:
-  - logs:CreateExportTask, logs:DescribeExportTasks
-  - s3:PutObject on the target bucket
+  - logs:CreateExportTask, logs:DescribeExportTasks (in all target regions)
+  - s3:PutObject on all target buckets
 """
 
 import sys
@@ -30,10 +39,7 @@ from awsglue.utils import getResolvedOptions
 # Configuration
 # ---------------------------------------------------------------------------
 
-args = getResolvedOptions(sys.argv, ["S3_BUCKET", "LOG_GROUPS"])
-
-S3_BUCKET = args["S3_BUCKET"]
-LOG_GROUPS = [lg.strip() for lg in args["LOG_GROUPS"].split(",") if lg.strip()]
+args = getResolvedOptions(sys.argv, ["EXPORT_CONFIG"])
 
 # CloudWatch export task polling interval (seconds)
 POLL_INTERVAL = 10
@@ -42,17 +48,58 @@ POLL_INTERVAL = 10
 MAX_TASK_WAIT = 3600
 
 # ---------------------------------------------------------------------------
-# AWS Clients
+# Parse Export Config
 # ---------------------------------------------------------------------------
 
-logs_client = boto3.client("logs")
+
+def parse_export_config(config_str):
+    """
+    Parse the EXPORT_CONFIG parameter into a structured list.
+
+    Format: region|bucket|log_group1,log_group2;region|bucket|log_group3
+
+    Returns:
+        List of dicts: [{"region": str, "bucket": str, "log_groups": [str]}]
+    """
+    entries = []
+    for entry in config_str.split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split("|")
+        if len(parts) != 3:
+            print("[WARN] Skipping malformed config entry: %s" % entry)
+            continue
+        region = parts[0].strip()
+        bucket = parts[1].strip()
+        log_groups = [lg.strip() for lg in parts[2].split(",") if lg.strip()]
+        if region and bucket and log_groups:
+            entries.append({
+                "region": region,
+                "bucket": bucket,
+                "log_groups": log_groups,
+            })
+    return entries
+
+
+EXPORT_CONFIG = parse_export_config(args["EXPORT_CONFIG"])
 
 # ---------------------------------------------------------------------------
 # Helper Functions
 # ---------------------------------------------------------------------------
 
+# Cache for regional CloudWatch clients
+_logs_clients = {}
 
-def wait_for_export_task(task_id):
+
+def get_logs_client(region):
+    """Get or create a CloudWatch Logs client for the specified region."""
+    if region not in _logs_clients:
+        _logs_clients[region] = boto3.client("logs", region_name=region)
+    return _logs_clients[region]
+
+
+def wait_for_export_task(logs_client, task_id):
     """
     Poll the export task until it completes or fails.
     Returns True if successful, False otherwise.
@@ -109,15 +156,20 @@ def build_s3_prefix(log_group_name, export_date):
 
 def main():
     print("=" * 60)
-    print("CloudWatch Log Group Exporter")
-    print("=" * 60)
-    print("S3 Bucket  : %s" % S3_BUCKET)
-    print("Log Groups : %s" % LOG_GROUPS)
+    print("CloudWatch Log Group Exporter (Multi-Region)")
     print("=" * 60)
 
-    if not LOG_GROUPS:
-        print("[ERROR] No log groups specified. Set --LOG_GROUPS parameter.")
+    if not EXPORT_CONFIG:
+        print("[ERROR] No valid export config. Set --EXPORT_CONFIG parameter.")
+        print("Format: region|bucket|log_group1,log_group2;region|bucket|log_group3")
         sys.exit(1)
+
+    print("Configured regions:")
+    for entry in EXPORT_CONFIG:
+        print("  %s -> s3://%s/ (%d log groups)" % (
+            entry["region"], entry["bucket"], len(entry["log_groups"])
+        ))
+    print("=" * 60)
 
     # Calculate previous day's time window (full day, UTC)
     today_utc = datetime.now(timezone.utc).replace(
@@ -134,60 +186,70 @@ def main():
         % (yesterday_start.isoformat(), yesterday_end.isoformat())
     )
 
-    # Build the S3 prefix for yesterday's date
     s3_date = yesterday_start
 
     total_tasks = 0
     total_succeeded = 0
 
-    for log_group_name in LOG_GROUPS:
-        print("\n" + "-" * 60)
-        print("Processing: %s" % log_group_name)
-        print("-" * 60)
+    for entry in EXPORT_CONFIG:
+        region = entry["region"]
+        bucket = entry["bucket"]
+        log_groups = entry["log_groups"]
 
-        s3_prefix = build_s3_prefix(log_group_name, s3_date)
-        print("  S3 Prefix: %s" % s3_prefix)
+        print("\n" + "=" * 60)
+        print("Region: %s | Bucket: %s" % (region, bucket))
+        print("=" * 60)
 
-        try:
-            response = logs_client.create_export_task(
-                logGroupName=log_group_name,
-                fromTime=from_time_ms,
-                to=to_time_ms,
-                destination=S3_BUCKET,
-                destinationPrefix=s3_prefix,
-            )
-            task_id = response["taskId"]
-            total_tasks += 1
-            print("  Task created: %s" % task_id)
+        logs_client = get_logs_client(region)
 
-            # Wait for completion (only one export task allowed at a time)
-            success = wait_for_export_task(task_id)
-            if success:
-                total_succeeded += 1
+        for log_group_name in log_groups:
+            print("\n" + "-" * 60)
+            print("Processing: %s [%s]" % (log_group_name, region))
+            print("-" * 60)
 
-        except logs_client.exceptions.LimitExceededException:
-            print("  [THROTTLE] LimitExceededException - waiting 60s before retry...")
-            time.sleep(60)
-            # Retry
+            s3_prefix = build_s3_prefix(log_group_name, s3_date)
+            print("  S3 Prefix: %s" % s3_prefix)
+
             try:
                 response = logs_client.create_export_task(
                     logGroupName=log_group_name,
                     fromTime=from_time_ms,
                     to=to_time_ms,
-                    destination=S3_BUCKET,
+                    destination=bucket,
                     destinationPrefix=s3_prefix,
                 )
                 task_id = response["taskId"]
                 total_tasks += 1
-                print("  Task created (retry): %s" % task_id)
-                success = wait_for_export_task(task_id)
+                print("  Task created: %s" % task_id)
+
+                # Wait for completion (only one export task allowed at a time per account)
+                success = wait_for_export_task(logs_client, task_id)
                 if success:
                     total_succeeded += 1
-            except Exception as e:
-                print("  [ERROR] Retry failed for %s: %s" % (log_group_name, repr(e)))
 
-        except Exception as e:
-            print("  [ERROR] Failed to export %s: %s" % (log_group_name, repr(e)))
+            except logs_client.exceptions.LimitExceededException:
+                print("  [THROTTLE] LimitExceededException - waiting 60s before retry...")
+                time.sleep(60)
+                # Retry
+                try:
+                    response = logs_client.create_export_task(
+                        logGroupName=log_group_name,
+                        fromTime=from_time_ms,
+                        to=to_time_ms,
+                        destination=bucket,
+                        destinationPrefix=s3_prefix,
+                    )
+                    task_id = response["taskId"]
+                    total_tasks += 1
+                    print("  Task created (retry): %s" % task_id)
+                    success = wait_for_export_task(logs_client, task_id)
+                    if success:
+                        total_succeeded += 1
+                except Exception as e:
+                    print("  [ERROR] Retry failed for %s: %s" % (log_group_name, repr(e)))
+
+            except Exception as e:
+                print("  [ERROR] Failed to export %s: %s" % (log_group_name, repr(e)))
 
     print("\n" + "=" * 60)
     print("SUMMARY")
